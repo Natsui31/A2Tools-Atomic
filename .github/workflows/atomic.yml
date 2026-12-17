@@ -1,0 +1,179 @@
+name: A2Tools Atomic
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish after the build and tests pass
+        type: boolean
+        default: false
+      revision:
+        description: Atomic revision for this upstream release
+        type: string
+        default: '1'
+permissions:
+  contents: read
+
+# Do not interrupt a release between signing and publishing.
+concurrency:
+  group: atomic-stable
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      commit: ${{ steps.plan.outputs.commit }}
+      revision: ${{ steps.plan.outputs.revision }}
+      target: ${{ steps.plan.outputs.target }}
+      changed: ${{ steps.plan.outputs.changed }}
+      publish: ${{ steps.mode.outputs.publish }}
+      daily: ${{ steps.mode.outputs.daily }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: plan
+        name: Compare the latest stable upstream release with the latest Atomic release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ inputs.revision || '1' }}
+        run: python3 scripts/check.py
+      - id: mode
+        env:
+          ENABLE: ${{ github.event_name == 'schedule' && vars.ATOMIC_AUTO_PUBLISH == 'true' || github.event_name == 'workflow_dispatch' && inputs.publish }}
+        run: |
+          if [[ $(date -u +%H%M) == 03[012]? ]]; then
+            echo "daily=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "publish=$ENABLE" >> "$GITHUB_OUTPUT"
+          echo "Publishing enabled — $ENABLE" >> "$GITHUB_STEP_SUMMARY"
+          if [[ $ENABLE == true ]]; then test -f public.hex; fi
+
+  compatibility:
+    needs: watch
+    if: github.event_name == 'schedule' && needs.watch.outputs.daily == 'true'
+    uses: ./.github/workflows/checks.yml
+
+  build:
+    needs: watch
+    if: github.event_name == 'workflow_dispatch' || (needs.watch.outputs.changed == 'true' && needs.watch.outputs.publish == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      VERSION: ${{ needs.watch.outputs.version }}
+      COMMIT: ${{ needs.watch.outputs.commit }}
+      ATOMIC_REVISION: ${{ needs.watch.outputs.revision }}
+      ATOMIC_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: taengu/A2Tools-DPS-Meter
+          ref: ${{ needs.watch.outputs.commit }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+      - name: Install build dependencies and run packaging tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev python3-cryptography
+          /usr/bin/python3 -m unittest discover -s tests -v
+          rustup default stable
+      - name: Build and package A2Tools Atomic
+        run: |
+          if [[ -f public.hex ]]; then
+            ATOMIC_PUBLIC_KEY=$(cat public.hex)
+          else
+            # A dry run may use a throwaway public key.
+            ATOMIC_PUBLIC_KEY=$(openssl genpkey -algorithm ED25519 | openssl pkey -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
+          fi
+          export ATOMIC_PUBLIC_KEY
+          bash scripts/build.sh
+          REVISION="$ATOMIC_REVISION" python3 scripts/manifest.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: atomic-candidate
+          path: out/
+          if-no-files-found: error
+          retention-days: 2
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: atomic-candidate
+          path: out
+      # This job runs on a fresh VM. WebKitGTK also brings in JavaScriptCore and libsoup.
+      - name: Install runtime dependencies for package verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 python3-cryptography binutils
+      - name: Verify the package contents without elevated privileges
+        run: |
+          (cd out && sha256sum -c SHA256SUMS)
+          mkdir -p build/verify
+          /usr/bin/python3 - <<'PY'
+          from scripts.deploy import unpack
+          from pathlib import Path
+          import json
+          digest = json.loads(Path("out/latest-v2.json").read_text())["rpmSha256"]
+          unpack(Path("out/a2tools-atomic.tar.gz"), Path("build/verify"), digest)
+          PY
+          for bin in build/verify/a2tools-{dps-meter,hotkeys}; do
+            readelf -h "$bin" | grep 'X86-64'
+            ldd "$bin" > deps.txt
+            if grep 'not found' deps.txt; then exit 1; fi
+          done
+
+  publish:
+    needs: [watch, test]
+    if: github.ref == 'refs/heads/main' && needs.watch.outputs.publish == 'true' && needs.watch.outputs.changed == 'true'
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.watch.outputs.version }}
+      REVISION: ${{ needs.watch.outputs.revision }}
+      COMMIT: ${{ needs.watch.outputs.commit }}
+      TARGET: ${{ needs.watch.outputs.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: atomic-candidate
+          path: out
+      - name: Regenerate the manifest from both archives
+        run: |
+          (cd out && sha256sum -c SHA256SUMS)
+          python3 scripts/manifest.py
+      - name: Sign the manifest with Ed25519
+        env:
+          ATOMIC_SIGNING_KEY: ${{ secrets.ATOMIC_SIGNING_KEY }}
+        run: ATOMIC_PUBLIC_KEY=$(cat public.hex) bash scripts/sign.sh
+      - name: Publish all release assets together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf 'Independent build of A2Tools DPS Meter for Bazzite and Fedora Atomic.\n\nUpstream commit: %s\nPackaging commit: %s\n' "$COMMIT" "$GITHUB_SHA" > notes.txt
+          gh release create "$TARGET" --target "$GITHUB_SHA" --title "A2Tools Atomic $TARGET" \
+            --draft --notes-file notes.txt out/a2tools-atomic.tar.gz out/sources.tar.gz \
+            out/SHA256SUMS out/latest-v2.json out/latest-v2.json.sig
+          gh release edit "$TARGET" --draft=false --latest

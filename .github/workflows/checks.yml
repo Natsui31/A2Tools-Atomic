@@ -1,0 +1,33 @@
+name: Tests and compatibility
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run tests without the production signing key
+        run: |
+          /usr/bin/python3 -m unittest discover -s tests -v
+          for file in scripts/*.sh; do bash -n "$file"; done
+      - name: Read the pinned upstream commit
+        id: baseline
+        run: echo "commit=$(jq -er .commit upstream.lock)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: taengu/A2Tools-DPS-Meter
+          ref: ${{ github.event_name == 'schedule' && 'main' || steps.baseline.outputs.commit }}
+          path: source
+          persist-credentials: false
+          sparse-checkout: src-tauri/src
+      - name: Check that the patch applies cleanly
+        run: git -C source apply --check "$PWD/patches/atomic.patch"
